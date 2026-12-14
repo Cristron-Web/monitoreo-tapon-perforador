@@ -574,8 +574,6 @@ with tab2:
         st.session_state["cache_analisis_vivo"] = {}
     if "uploader_key" not in st.session_state:
         st.session_state["uploader_key"] = 0
-    if "cam_key" not in st.session_state:
-        st.session_state["cam_key"] = 0
     if "ultimo_evento_info" not in st.session_state:
         st.session_state["ultimo_evento_info"] = None
     if st.session_state.pop("reset_slider_planta", False):
@@ -593,7 +591,6 @@ with tab2:
         st.session_state["archivos_guardados_ids"].clear()
         st.session_state["cache_analisis_vivo"].clear()
         st.session_state["uploader_key"] += 1
-        st.session_state["cam_key"] += 1
         st.session_state.pop("clave_secuencia_vista", None)
         st.session_state["reset_slider_planta"] = True
         gc.collect()
@@ -610,39 +607,21 @@ with tab2:
         "Turno", ["Turno 1 (Matutino)", "Turno 2 (Vespertino)", "Turno 3 (Nocturno)"]
     )
 
-    modo_captura = st.radio(
-        "Método de captura de imágenes:",
-        [
-            "📁 Subir secuencia o galería (.jpg, .png, .webp)",
-            "📷 Cámara directa en navegador (Recomendado para celular)",
-        ],
-        horizontal=True,
-    )
-
     col_up, col_sync, col_clear = st.columns([3.4, 1.1, 1.1])
-    archivos = None
-    foto_camara = None
-
     with col_up:
-        if modo_captura.startswith("📁"):
-            archivos = st.file_uploader(
-                "Seleccionar imágenes (en celular sube de 1 a 5 fotos por turno para carga rápida)",
-                type=["jpg", "jpeg", "png", "webp"],
-                accept_multiple_files=True,
-                key=f"uploader_vivo_{st.session_state['uploader_key']}",
-            )
-        else:
-            foto_camara = st.camera_input(
-                "Apunta al tapón y captura directamente sin salir del navegador",
-                key=f"cam_vivo_{st.session_state['cam_key']}",
-            )
+        archivos = st.file_uploader(
+            "Cargar secuencia de imágenes del tapón actual (.jpg, .png, .webp)",
+            type=["jpg", "jpeg", "png", "webp"],
+            accept_multiple_files=True,
+            key=f"uploader_vivo_{st.session_state['uploader_key']}",
+        )
     with col_sync:
         st.write("")
         st.write("")
         if st.button(
             "🔄 Sincronizar",
             use_container_width=True,
-            help="Actualizar capturas recibidas en la sesión",
+            help="Actualizar capturas cargadas en la sesión",
         ):
             st.rerun()
     with col_clear:
@@ -656,27 +635,6 @@ with tab2:
             limpiar_area_activa()
             st.session_state["ultimo_evento_info"] = None
             st.rerun()
-
-    if foto_camara is not None:
-        id_cam = f"cam_{foto_camara.name}_{foto_camara.size}"
-        if id_cam not in st.session_state["archivos_guardados_ids"]:
-            existentes = [
-                f
-                for f in os.listdir(CARPETA_VIVO)
-                if f.lower().endswith((".jpg", ".jpeg", ".png", ".webp"))
-            ]
-            correlativo = len(existentes) + 1
-            hora = datetime.now().strftime("%H%M%S")
-            nombre_destino = f"Captura_{correlativo:03d}_{hora}.jpg"
-            ruta_destino = os.path.join(CARPETA_VIVO, nombre_destino)
-
-            bytes_raw = np.frombuffer(foto_camara.getvalue(), dtype=np.uint8)
-            img_dec = cv2.imdecode(bytes_raw, cv2.IMREAD_COLOR)
-            if img_dec is not None:
-                cv2.imwrite(ruta_destino, redimensionar_imagen(img_dec, ancho_max=640))
-            st.session_state["archivos_guardados_ids"].add(id_cam)
-            st.session_state["ultimo_evento_info"] = None
-            gc.collect()
 
     if archivos:
         existentes = [
@@ -761,7 +719,7 @@ with tab2:
         if not st.session_state["ultimo_evento_info"]:
             st.info(
                 f"Línea lista (`PLC: STANDBY`) para inspeccionar **{tapon_id}**. "
-                "Sube una secuencia de imágenes o usa la cámara directa arriba para evaluar."
+                "Sube una secuencia de imágenes arriba para evaluar."
             )
     else:
         def clave_orden(nombre):
