@@ -1,10 +1,14 @@
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch
+torchvision
 streamlit
-opencv-python-headless
 numpy
 pandas
-matplotlib
-joblib
 scikit-learn
 lightgbm
+joblib
+matplotlib
+opencv-python-headless
 ultralytics
 openpyxl
+pillow
