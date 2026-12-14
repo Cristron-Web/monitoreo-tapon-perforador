@@ -8,6 +8,7 @@ scikit-learn
 lightgbm
 joblib
 matplotlib
+opencv-python==4.10.0.84
 ultralytics
 openpyxl
 pillow
