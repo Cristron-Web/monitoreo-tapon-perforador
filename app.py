@@ -1,3 +1,4 @@
+import gc
 import io
 import os
 import re
@@ -41,6 +42,89 @@ def cargar_modelos():
     clf = joblib.load("data/modelo_riesgo.joblib")
     reg = joblib.load("data/modelo_rul.joblib")
     return clf, reg
+
+
+@st.cache_data(show_spinner=False)
+def evaluar_ciclo_tab1(corrida_id: int, ciclo: int):
+    df_all = cargar_datos()
+    clf, reg = cargar_modelos()
+    df_c = df_all[df_all["corrida_id"] == corrida_id].reset_index(drop=True)
+    fila_local = df_c[df_c["ciclo"] == ciclo].iloc[0]
+    idx_g = int(
+        df_all[(df_all["corrida_id"] == corrida_id) & (df_all["ciclo"] == ciclo)].index[0]
+    )
+
+    t0 = time.perf_counter()
+    img_c = generar_cuadro_tapon(desgaste=float(fila_local["desgaste_real"]), seed=idx_g)
+    vis_res = analizar_cuadro(img_c)
+
+    X_act = pd.DataFrame([fila_local[FEATURES]])
+    prob_r = float(clf.predict_proba(X_act)[0, 1]) * 100.0
+    rul_est = max(0.0, float(reg.predict(X_act)[0]))
+    t_ms = (time.perf_counter() - t0) * 1000.0
+
+    buf_iso = io.BytesIO()
+    fig_iso, ax_iso = plt.subplots(figsize=(3.5, 3.5))
+    ax_iso.imshow(vis_res["hillshade"], cmap="turbo")
+    ax_iso.contour(
+        vis_res["img_suave"], levels=7, colors="black", linewidths=0.6, alpha=0.75
+    )
+    ax_iso.axis("off")
+    fig_iso.savefig(buf_iso, format="png", bbox_inches="tight", dpi=110)
+    plt.close(fig_iso)
+
+    buf_t1 = io.BytesIO()
+    fig1, ax1 = plt.subplots(figsize=(5, 2.8))
+    ax1.plot(df_c["ciclo"], df_c["ovalamiento"], label="Ovalamiento", alpha=0.5)
+    ax1.plot(
+        df_c["ciclo"],
+        df_c["ovalamiento_ma3"],
+        label="Tendencia móvil (MA3)",
+        linewidth=2,
+    )
+    ax1.axvline(ciclo, color="red", linestyle="--", label="Ciclo actual")
+    ax1.set_xlabel("Ciclo")
+    ax1.set_ylabel("Ovalamiento")
+    ax1.legend(fontsize=8)
+    ax1.grid(alpha=0.3)
+    fig1.savefig(buf_t1, format="png", bbox_inches="tight", dpi=110)
+    plt.close(fig1)
+
+    buf_t2 = io.BytesIO()
+    fig2, ax2 = plt.subplots(figsize=(5, 2.8))
+    ax2.plot(
+        df_c["ciclo"],
+        df_c["rugosidad"],
+        label="Rugosidad (Sobel)",
+        color="orange",
+        alpha=0.5,
+    )
+    ax2.plot(
+        df_c["ciclo"],
+        df_c["rugosidad_ma3"],
+        label="Tendencia móvil (MA3)",
+        color="darkorange",
+        linewidth=2,
+    )
+    ax2.axvline(ciclo, color="red", linestyle="--", label="Ciclo actual")
+    ax2.set_xlabel("Ciclo")
+    ax2.set_ylabel("Rugosidad")
+    ax2.legend(fontsize=8)
+    ax2.grid(alpha=0.3)
+    fig2.savefig(buf_t2, format="png", bbox_inches="tight", dpi=110)
+    plt.close(fig2)
+
+    return (
+        fila_local.to_dict(),
+        img_c,
+        vis_res,
+        prob_r,
+        rul_est,
+        t_ms,
+        buf_iso.getvalue(),
+        buf_t1.getvalue(),
+        buf_t2.getvalue(),
+    )
 
 
 def incrementar_id_tapon(codigo: str) -> str:
@@ -110,12 +194,19 @@ def anexar_frames_historial(
     df_final.to_csv(RUTA_HISTORIAL_FRAMES, index=False)
 
 
-def redimensionar_preview(img_bgr: np.ndarray, ancho_max: int = 480) -> np.ndarray:
-    h, w = img_bgr.shape[:2]
+def redimensionar_imagen(img: np.ndarray, ancho_max: int = 640) -> np.ndarray:
+    h, w = img.shape[:2]
     if w <= ancho_max:
-        return img_bgr
+        return img
     nuevo_h = max(1, int(h * (ancho_max / w)))
-    return cv2.resize(img_bgr, (ancho_max, nuevo_h), interpolation=cv2.INTER_AREA)
+    return cv2.resize(img, (ancho_max, nuevo_h), interpolation=cv2.INTER_AREA)
+
+
+def comprimir_a_jpeg(img: np.ndarray, calidad: int = 80) -> bytes:
+    if img.dtype != np.uint8:
+        img = np.clip(img, 0, 255).astype(np.uint8)
+    ok, buf = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), calidad])
+    return buf.tobytes() if ok else b""
 
 
 def dibujar_grafica_hmi(
@@ -319,7 +410,6 @@ COLS_CUARENTENA = [
 ]
 
 df = cargar_datos()
-modelo_riesgo, modelo_rul = cargar_modelos()
 
 tab1, tab2, tab3 = st.tabs(
     [
@@ -330,36 +420,32 @@ tab1, tab2, tab3 = st.tabs(
 )
 
 # ==============================================================================
-# PESTAÑA 1: SIMULACIÓN DE CORRIDA COMPLETA
+# PESTAÑA 1: SIMULACIÓN DE CORRIDA COMPLETA (CON CACHÉ DE ALTA VELOCIDAD)
 # ==============================================================================
 with tab1:
     st.sidebar.header("Control de Corrida (Edge)")
     corridas = sorted(df["corrida_id"].unique())
     corrida_sel = st.sidebar.selectbox("Seleccionar Corrida ID", corridas)
 
-    df_corrida = df[df["corrida_id"] == corrida_sel].reset_index(drop=True)
+    df_corrida_bounds = df[df["corrida_id"] == corrida_sel]["ciclo"]
     ciclo_sel = st.sidebar.slider(
         "Ciclo de operación (pieza actual)",
-        min_value=int(df_corrida["ciclo"].min()),
-        max_value=int(df_corrida["ciclo"].max()),
-        value=int(df_corrida["ciclo"].max() // 2),
+        min_value=int(df_corrida_bounds.min()),
+        max_value=int(df_corrida_bounds.max()),
+        value=int(df_corrida_bounds.max() // 2),
     )
 
-    fila = df_corrida[df_corrida["ciclo"] == ciclo_sel].iloc[0]
-    idx_global = int(
-        df[(df["corrida_id"] == corrida_sel) & (df["ciclo"] == ciclo_sel)].index[0]
-    )
-
-    t_inicio = time.perf_counter()
-    img_cruda = generar_cuadro_tapon(
-        desgaste=float(fila["desgaste_real"]), seed=idx_global
-    )
-    vis = analizar_cuadro(img_cruda)
-
-    X_actual = pd.DataFrame([fila[FEATURES]])
-    prob_riesgo = float(modelo_riesgo.predict_proba(X_actual)[0, 1]) * 100.0
-    rul_estimado = max(0.0, float(modelo_rul.predict(X_actual)[0]))
-    tiempo_ms = (time.perf_counter() - t_inicio) * 1000.0
+    (
+        fila,
+        img_cruda,
+        vis,
+        prob_riesgo,
+        rul_estimado,
+        tiempo_ms,
+        png_iso,
+        png_t1,
+        png_t2,
+    ) = evaluar_ciclo_tab1(int(corrida_sel), int(ciclo_sel))
 
     col1, col2, col3, col4, col5 = st.columns(5)
     col1.metric("Riesgo de Defecto", f"{prob_riesgo:.1f}%")
@@ -422,64 +508,18 @@ with tab1:
             use_container_width=True,
         )
     with v4:
-        fig_iso, ax_iso = plt.subplots(figsize=(3.5, 3.5))
-        ax_iso.imshow(vis["hillshade"], cmap="turbo")
-        ax_iso.contour(
-            vis["img_suave"], levels=7, colors="black", linewidths=0.6, alpha=0.75
+        st.image(
+            png_iso,
+            caption="4. Mapa de relieve (Hillshade + Isolíneas)",
+            use_container_width=True,
         )
-        ax_iso.axis("off")
-        st.pyplot(fig_iso)
-        plt.close(fig_iso)
-        st.caption("4. Mapa de relieve (Hillshade + Isolíneas)")
 
     st.subheader(f"Tendencias Operativas — Corrida #{corrida_sel}")
     t1, t2 = st.columns(2)
-
     with t1:
-        fig1, ax1 = plt.subplots(figsize=(5, 2.8))
-        ax1.plot(
-            df_corrida["ciclo"],
-            df_corrida["ovalamiento"],
-            label="Ovalamiento",
-            alpha=0.5,
-        )
-        ax1.plot(
-            df_corrida["ciclo"],
-            df_corrida["ovalamiento_ma3"],
-            label="Tendencia móvil (MA3)",
-            linewidth=2,
-        )
-        ax1.axvline(ciclo_sel, color="red", linestyle="--", label="Ciclo actual")
-        ax1.set_xlabel("Ciclo")
-        ax1.set_ylabel("Ovalamiento")
-        ax1.legend(fontsize=8)
-        ax1.grid(alpha=0.3)
-        st.pyplot(fig1)
-        plt.close(fig1)
-
+        st.image(png_t1, use_container_width=True)
     with t2:
-        fig2, ax2 = plt.subplots(figsize=(5, 2.8))
-        ax2.plot(
-            df_corrida["ciclo"],
-            df_corrida["rugosidad"],
-            label="Rugosidad (Sobel)",
-            color="orange",
-            alpha=0.5,
-        )
-        ax2.plot(
-            df_corrida["ciclo"],
-            df_corrida["rugosidad_ma3"],
-            label="Tendencia móvil (MA3)",
-            color="darkorange",
-            linewidth=2,
-        )
-        ax2.axvline(ciclo_sel, color="red", linestyle="--", label="Ciclo actual")
-        ax2.set_xlabel("Ciclo")
-        ax2.set_ylabel("Rugosidad")
-        ax2.legend(fontsize=8)
-        ax2.grid(alpha=0.3)
-        st.pyplot(fig2)
-        plt.close(fig2)
+        st.image(png_t2, use_container_width=True)
 
     st.divider()
 
@@ -534,6 +574,8 @@ with tab2:
         st.session_state["cache_analisis_vivo"] = {}
     if "uploader_key" not in st.session_state:
         st.session_state["uploader_key"] = 0
+    if "cam_key" not in st.session_state:
+        st.session_state["cam_key"] = 0
     if "ultimo_evento_info" not in st.session_state:
         st.session_state["ultimo_evento_info"] = None
     if st.session_state.pop("reset_slider_planta", False):
@@ -551,8 +593,10 @@ with tab2:
         st.session_state["archivos_guardados_ids"].clear()
         st.session_state["cache_analisis_vivo"].clear()
         st.session_state["uploader_key"] += 1
+        st.session_state["cam_key"] += 1
         st.session_state.pop("clave_secuencia_vista", None)
         st.session_state["reset_slider_planta"] = True
+        gc.collect()
 
     st.subheader("Control de Calidad en Línea — Inspección Consecutiva de Tapones")
 
@@ -566,21 +610,39 @@ with tab2:
         "Turno", ["Turno 1 (Matutino)", "Turno 2 (Vespertino)", "Turno 3 (Nocturno)"]
     )
 
+    modo_captura = st.radio(
+        "Método de captura de imágenes:",
+        [
+            "📁 Subir secuencia o galería (.jpg, .png, .webp)",
+            "📷 Cámara directa en navegador (Recomendado para celular)",
+        ],
+        horizontal=True,
+    )
+
     col_up, col_sync, col_clear = st.columns([3.4, 1.1, 1.1])
+    archivos = None
+    foto_camara = None
+
     with col_up:
-        archivos = st.file_uploader(
-            "Cargar secuencia del tapón actual o capturar desde cámara móvil (.jpg, .png)",
-            type=["jpg", "jpeg", "png"],
-            accept_multiple_files=True,
-            key=f"uploader_vivo_{st.session_state['uploader_key']}",
-        )
+        if modo_captura.startswith("📁"):
+            archivos = st.file_uploader(
+                "Seleccionar imágenes (en celular sube de 1 a 5 fotos por turno para carga rápida)",
+                type=["jpg", "jpeg", "png", "webp"],
+                accept_multiple_files=True,
+                key=f"uploader_vivo_{st.session_state['uploader_key']}",
+            )
+        else:
+            foto_camara = st.camera_input(
+                "Apunta al tapón y captura directamente sin salir del navegador",
+                key=f"cam_vivo_{st.session_state['cam_key']}",
+            )
     with col_sync:
         st.write("")
         st.write("")
         if st.button(
             "🔄 Sincronizar",
             use_container_width=True,
-            help="Actualizar capturas enviadas desde celular",
+            help="Actualizar capturas recibidas en la sesión",
         ):
             st.rerun()
     with col_clear:
@@ -595,11 +657,32 @@ with tab2:
             st.session_state["ultimo_evento_info"] = None
             st.rerun()
 
+    if foto_camara is not None:
+        id_cam = f"cam_{foto_camara.name}_{foto_camara.size}"
+        if id_cam not in st.session_state["archivos_guardados_ids"]:
+            existentes = [
+                f
+                for f in os.listdir(CARPETA_VIVO)
+                if f.lower().endswith((".jpg", ".jpeg", ".png", ".webp"))
+            ]
+            correlativo = len(existentes) + 1
+            hora = datetime.now().strftime("%H%M%S")
+            nombre_destino = f"Captura_{correlativo:03d}_{hora}.jpg"
+            ruta_destino = os.path.join(CARPETA_VIVO, nombre_destino)
+
+            bytes_raw = np.frombuffer(foto_camara.getvalue(), dtype=np.uint8)
+            img_dec = cv2.imdecode(bytes_raw, cv2.IMREAD_COLOR)
+            if img_dec is not None:
+                cv2.imwrite(ruta_destino, redimensionar_imagen(img_dec, ancho_max=640))
+            st.session_state["archivos_guardados_ids"].add(id_cam)
+            st.session_state["ultimo_evento_info"] = None
+            gc.collect()
+
     if archivos:
         existentes = [
             f
             for f in os.listdir(CARPETA_VIVO)
-            if f.lower().endswith((".jpg", ".jpeg", ".png"))
+            if f.lower().endswith((".jpg", ".jpeg", ".png", ".webp"))
         ]
         correlativo = len(existentes) + 1
 
@@ -608,20 +691,26 @@ with tab2:
             if id_unico in st.session_state["archivos_guardados_ids"]:
                 continue
 
-            ext = os.path.splitext(arch.name)[1].lower() or ".jpg"
             if re.search(r"frame_\d+", arch.name.lower()):
-                nombre_destino = arch.name
+                nombre_base = os.path.splitext(arch.name)[0] + ".jpg"
             else:
                 hora = datetime.now().strftime("%H%M%S")
-                nombre_destino = f"Captura_{correlativo:03d}_{hora}{ext}"
+                nombre_base = f"Captura_{correlativo:03d}_{hora}.jpg"
                 correlativo += 1
 
-            ruta_destino = os.path.join(CARPETA_VIVO, nombre_destino)
-            with open(ruta_destino, "wb") as f_out:
-                f_out.write(arch.getbuffer())
+            ruta_destino = os.path.join(CARPETA_VIVO, nombre_base)
+            bytes_raw = np.frombuffer(arch.getvalue(), dtype=np.uint8)
+            img_dec = cv2.imdecode(bytes_raw, cv2.IMREAD_COLOR)
+            if img_dec is not None:
+                img_opt = redimensionar_imagen(img_dec, ancho_max=640)
+                cv2.imwrite(ruta_destino, img_opt)
+            else:
+                with open(ruta_destino, "wb") as f_out:
+                    f_out.write(arch.getbuffer())
 
             st.session_state["archivos_guardados_ids"].add(id_unico)
             st.session_state["ultimo_evento_info"] = None
+        gc.collect()
 
     cal1, cal2, cal3 = st.columns(3)
     sensibilidad = cal1.slider(
@@ -663,7 +752,7 @@ with tab2:
     archivos_disco = [
         f
         for f in os.listdir(CARPETA_VIVO)
-        if f.lower().endswith((".jpg", ".jpeg", ".png"))
+        if f.lower().endswith((".jpg", ".jpeg", ".png", ".webp"))
     ]
 
     df_seq = None
@@ -672,7 +761,7 @@ with tab2:
         if not st.session_state["ultimo_evento_info"]:
             st.info(
                 f"Línea lista (`PLC: STANDBY`) para inspeccionar **{tapon_id}**. "
-                "Sube una secuencia de imágenes o captura desde cámara móvil para evaluar."
+                "Sube una secuencia de imágenes o usa la cámara directa arriba para evaluar."
             )
     else:
         def clave_orden(nombre):
@@ -681,38 +770,78 @@ with tab2:
 
         archivos_ordenados = sorted(archivos_disco, key=clave_orden)
 
+        pendientes_t2 = [
+            n
+            for n in archivos_ordenados
+            if (n, round(sensibilidad, 2)) not in st.session_state["cache_analisis_vivo"]
+        ]
+        barra_t2 = None
+        if pendientes_t2:
+            barra_t2 = st.progress(
+                0.0,
+                text=f"Analizando imágenes con YOLOv8-seg (0/{len(pendientes_t2)})...",
+            )
+
         resultados = []
         imagenes_procesadas = {}
         tiempo_total_ms = 0.0
+        procesados_nuevos = 0
 
         for nombre in archivos_ordenados:
             ruta_img = os.path.join(CARPETA_VIVO, nombre)
             clave_cache = (nombre, round(sensibilidad, 2))
 
             if clave_cache in st.session_state["cache_analisis_vivo"]:
-                img_bgr, res, latencia_ms = st.session_state["cache_analisis_vivo"][
-                    clave_cache
-                ]
+                paquete = st.session_state["cache_analisis_vivo"][clave_cache]
             else:
                 img_bgr = cv2.imread(ruta_img, cv2.IMREAD_COLOR)
                 if img_bgr is None:
                     continue
+                img_bgr = redimensionar_imagen(img_bgr, ancho_max=640)
                 t0 = time.perf_counter()
                 res = analizar_imagen_real(img_bgr, sensibilidad=sensibilidad)
                 latencia_ms = (time.perf_counter() - t0) * 1000.0
-                st.session_state["cache_analisis_vivo"][clave_cache] = (
-                    img_bgr,
-                    res,
+
+                paquete = (
+                    bool(res["hay_tapon"]),
+                    float(res["indice_rugosidad"]),
+                    float(res["pct_zona_critica"]),
                     latencia_ms,
+                    comprimir_a_jpeg(img_bgr, 80),
+                    comprimir_a_jpeg(res["sin_gotas"], 80),
+                    comprimir_a_jpeg(res["heatmap_bgr"], 80),
+                    comprimir_a_jpeg(res["superpuesta_bgr"], 80),
                 )
+                st.session_state["cache_analisis_vivo"][clave_cache] = paquete
+                procesados_nuevos += 1
+                if barra_t2 is not None:
+                    barra_t2.progress(
+                        procesados_nuevos / len(pendientes_t2),
+                        text=f"Analizando imágenes con YOLOv8-seg ({procesados_nuevos}/{len(pendientes_t2)})...",
+                    )
+
+            if barra_t2 is not None and procesados_nuevos == len(pendientes_t2):
+                barra_t2.empty()
+                gc.collect()
+
+            (
+                hay_tapon,
+                ind_rugosidad,
+                pct_critica,
+                latencia_ms,
+                jpg_orig,
+                jpg_filt,
+                jpg_heat,
+                jpg_sup,
+            ) = paquete
 
             tiempo_total_ms += latencia_ms
 
-            if not res["hay_tapon"]:
+            if not hay_tapon:
                 estado = "SIN TAPÓN"
-            elif res["pct_zona_critica"] >= umbral_alerta:
+            elif pct_critica >= umbral_alerta:
                 estado = "ALERTA"
-            elif res["pct_zona_critica"] >= umbral_precaucion:
+            elif pct_critica >= umbral_precaucion:
                 estado = "PRECAUCIÓN"
             else:
                 estado = "ESTABLE"
@@ -720,14 +849,23 @@ with tab2:
             resultados.append(
                 {
                     "Frame": nombre,
-                    "Tapón": "Sí" if res["hay_tapon"] else "No",
-                    "Rugosidad": res["indice_rugosidad"],
-                    "Área Crítica (%)": res["pct_zona_critica"],
+                    "Tapón": "Sí" if hay_tapon else "No",
+                    "Rugosidad": ind_rugosidad,
+                    "Área Crítica (%)": pct_critica,
                     "Latencia (ms)": round(latencia_ms, 1),
                     "Estado": estado,
                 }
             )
-            imagenes_procesadas[nombre] = (img_bgr, res, estado, latencia_ms)
+            imagenes_procesadas[nombre] = (
+                jpg_orig,
+                jpg_filt,
+                jpg_heat,
+                jpg_sup,
+                estado,
+                latencia_ms,
+                pct_critica,
+                ind_rugosidad,
+            )
 
         if resultados:
             df_seq = pd.DataFrame(resultados)
@@ -934,34 +1072,14 @@ with tab2:
             )
 
             st.subheader("Evolución de Área Crítica por Frame")
-            fig_seq, ax_seq = plt.subplots(figsize=(10, 2.8))
-            ax_seq.plot(
-                df_seq["Frame"],
-                df_seq["Área Crítica (%)"],
-                marker="o",
-                color="crimson",
-                label="Área Crítica (%)",
-            )
-            ax_seq.axhline(
+            grafica_seq_bgr = dibujar_grafica_hmi(
+                df_seq["Frame"].tolist(),
+                df_seq["Área Crítica (%)"].tolist(),
                 umbral_alerta,
-                color="red",
-                linestyle="--",
-                alpha=0.7,
-                label=f"Umbral Paro ({umbral_alerta:.1f}%)",
-            )
-            ax_seq.axhline(
                 umbral_precaucion,
-                color="orange",
-                linestyle=":",
-                alpha=0.7,
-                label=f"Precaución ({umbral_precaucion:.1f}%)",
+                len(df_seq),
             )
-            ax_seq.set_ylabel("Área Crítica (%)")
-            ax_seq.tick_params(axis="x", rotation=45, labelsize=8)
-            ax_seq.legend(fontsize=8)
-            ax_seq.grid(alpha=0.3)
-            st.pyplot(fig_seq)
-            plt.close(fig_seq)
+            st.image(grafica_seq_bgr, channels="BGR", use_container_width=True)
 
             st.subheader(f"Tabla de Resultados — Secuencia Activa ({tapon_id})")
             st.dataframe(df_seq, use_container_width=True)
@@ -981,17 +1099,64 @@ with tab2:
                 frame_sel = opciones_frames[0]
                 st.caption(f"Mostrando captura única: **{frame_sel}**")
             else:
-                if st.session_state.get("clave_secuencia_vista") != clave_secuencia:
+                if (
+                    st.session_state.get("clave_secuencia_vista") != clave_secuencia
+                    or st.session_state.get("slider_frame_planta") not in opciones_frames
+                ):
                     st.session_state["clave_secuencia_vista"] = clave_secuencia
                     st.session_state["slider_frame_planta"] = frame_objetivo
 
-                frame_sel = st.select_slider(
-                    "Desliza manualmente para auditar cualquier cuadro (posicionado inicialmente en el frame crítico):",
-                    options=opciones_frames,
-                    key="slider_frame_planta",
+                def cambiar_frame(lista_frames: list[str], paso: int):
+                    actual = st.session_state.get("slider_frame_planta")
+                    if actual in lista_frames:
+                        nuevo_idx = max(
+                            0,
+                            min(len(lista_frames) - 1, lista_frames.index(actual) + paso),
+                        )
+                        st.session_state["slider_frame_planta"] = lista_frames[nuevo_idx]
+
+                idx_actual = opciones_frames.index(
+                    st.session_state["slider_frame_planta"]
                 )
 
-            img_bgr, res_sel, estado_sel, lat_sel = imagenes_procesadas[frame_sel]
+                col_prev, col_slider, col_next = st.columns(
+                    [1.1, 5.8, 1.1], vertical_alignment="center"
+                )
+                with col_prev:
+                    st.button(
+                        "⬅️ Anterior",
+                        on_click=cambiar_frame,
+                        args=(opciones_frames, -1),
+                        disabled=(idx_actual == 0),
+                        use_container_width=True,
+                        help="Retroceder un cuadro",
+                    )
+                with col_slider:
+                    frame_sel = st.select_slider(
+                        f"Cuadro {idx_actual + 1} de {len(opciones_frames)} — Desliza o usa las flechas para auditar:",
+                        options=opciones_frames,
+                        key="slider_frame_planta",
+                    )
+                with col_next:
+                    st.button(
+                        "Siguiente ➡️",
+                        on_click=cambiar_frame,
+                        args=(opciones_frames, 1),
+                        disabled=(idx_actual == len(opciones_frames) - 1),
+                        use_container_width=True,
+                        help="Avanzar un cuadro",
+                    )
+
+            (
+                jpg_orig,
+                jpg_filt,
+                jpg_heat,
+                jpg_sup,
+                estado_sel,
+                lat_sel,
+                pct_sel,
+                rug_sel,
+            ) = imagenes_procesadas[frame_sel]
 
             if estado_sel == "SIN TAPÓN":
                 st.info(
@@ -1001,43 +1166,40 @@ with tab2:
             elif estado_sel == "ALERTA":
                 st.error(
                     f"**{frame_sel} — DEFECTO CRÍTICO DETECTADO:** "
-                    f"{res_sel['pct_zona_critica']:.1f}% de área dañada | "
-                    f"Rugosidad: {res_sel['indice_rugosidad']} | Tiempo: {lat_sel:.1f} ms"
+                    f"{pct_sel:.1f}% de área dañada | "
+                    f"Rugosidad: {rug_sel} | Tiempo: {lat_sel:.1f} ms"
                 )
             elif estado_sel == "PRECAUCIÓN":
                 st.warning(
-                    f"**{frame_sel} — PRECAUCIÓN:** {res_sel['pct_zona_critica']:.1f}% área crítica | "
-                    f"Rugosidad: {res_sel['indice_rugosidad']} | Tiempo: {lat_sel:.1f} ms"
+                    f"**{frame_sel} — PRECAUCIÓN:** {pct_sel:.1f}% área crítica | "
+                    f"Rugosidad: {rug_sel} | Tiempo: {lat_sel:.1f} ms"
                 )
             else:
                 st.success(
-                    f"**{frame_sel} — SUPERFICIE ESTABLE:** {res_sel['pct_zona_critica']:.1f}% área crítica | "
-                    f"Rugosidad: {res_sel['indice_rugosidad']} | Tiempo: {lat_sel:.1f} ms"
+                    f"**{frame_sel} — SUPERFICIE ESTABLE:** {pct_sel:.1f}% área crítica | "
+                    f"Rugosidad: {rug_sel} | Tiempo: {lat_sel:.1f} ms"
                 )
 
             c1, c2 = st.columns(2)
             with c1:
                 st.image(
-                    img_bgr,
-                    channels="BGR",
+                    jpg_orig,
                     caption=f"1. Original ({frame_sel})",
                     use_container_width=True,
                 )
                 st.image(
-                    res_sel["sin_gotas"],
+                    jpg_filt,
                     caption="2. Filtrado (Bilateral anti-ruido + CLAHE)",
                     use_container_width=True,
                 )
             with c2:
                 st.image(
-                    res_sel["heatmap_bgr"],
-                    channels="BGR",
+                    jpg_heat,
                     caption="3. Mapa de Relieve (Azul=Liso | Amarillo/Rojo=Rugosidad)",
                     use_container_width=True,
                 )
                 st.image(
-                    res_sel["superpuesta_bgr"],
-                    channels="BGR",
+                    jpg_sup,
                     caption="4. Vista Asistida para el Operador (Silueta YOLOv8-seg)",
                     use_container_width=True,
                 )
@@ -1173,8 +1335,8 @@ with tab3:
     up_s1, up_s2 = st.columns([4.5, 1.1])
     with up_s1:
         archivos_stream = st.file_uploader(
-            "Cargar secuencia de frames para el stream (.jpg, .png)",
-            type=["jpg", "jpeg", "png"],
+            "Cargar secuencia de frames para el stream (.jpg, .png, .webp)",
+            type=["jpg", "jpeg", "png", "webp"],
             accept_multiple_files=True,
             key=f"uploader_stream_hmi_{st.session_state['stream_uploader_key']}",
         )
@@ -1190,6 +1352,7 @@ with tab3:
             st.session_state["stream_activo"] = False
             st.session_state["cache_stream_hmi"].clear()
             st.session_state["stream_uploader_key"] += 1
+            gc.collect()
             st.rerun()
 
     if not archivos_stream:
@@ -1273,18 +1436,19 @@ with tab3:
         if img_bgr is None:
             return None
 
+        img_bgr = redimensionar_imagen(img_bgr, ancho_max=640)
         t_inf0 = time.perf_counter()
         res_s = analizar_imagen_real(img_bgr, sensibilidad=sens)
         lat_inf_ms = (time.perf_counter() - t_inf0) * 1000.0
 
         paquete = (
-            res_s["hay_tapon"],
+            bool(res_s["hay_tapon"]),
             float(res_s["pct_zona_critica"]),
             float(res_s["indice_rugosidad"]),
             lat_inf_ms,
-            redimensionar_preview(img_bgr, 480),
-            redimensionar_preview(res_s["superpuesta_bgr"], 480),
-            redimensionar_preview(res_s["heatmap_bgr"], 480),
+            comprimir_a_jpeg(redimensionar_imagen(img_bgr, 440), 78),
+            comprimir_a_jpeg(redimensionar_imagen(res_s["superpuesta_bgr"], 440), 78),
+            comprimir_a_jpeg(redimensionar_imagen(res_s["heatmap_bgr"], 440), 78),
         )
         st.session_state["cache_stream_hmi"][clave_s] = paquete
         return paquete
@@ -1323,6 +1487,7 @@ with tab3:
                             i_p / len(pendientes),
                             text=f"Procesando visión IA para proyección continua ({i_p}/{len(pendientes)} cuadros nuevos)...",
                         )
+                gc.collect()
 
         ciclo_bucle = 1
         while st.session_state["stream_activo"]:
@@ -1431,21 +1596,18 @@ with tab3:
                     with v_col1:
                         st.image(
                             prev_orig,
-                            channels="BGR",
                             caption=f"1. Cámara en Línea ({arch.name})",
                             use_container_width=True,
                         )
                     with v_col2:
                         st.image(
                             prev_seg,
-                            channels="BGR",
                             caption="2. Detección y Silueta YOLOv8-seg",
                             use_container_width=True,
                         )
                     with v_col3:
                         st.image(
                             prev_heat,
-                            channels="BGR",
                             caption="3. Mapa de Relieve en Tiempo Real",
                             use_container_width=True,
                         )
